@@ -145,48 +145,100 @@ jobs:
       - name: Bundle FFmpeg (Linux)
         if: runner.os == 'Linux' && matrix.ffmpeg == 'bundled'
         shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+
           mkdir -p package/bin ffmpeg_tmp
 
-          archive_name="ffmpeg-n9.0-latest-linux64-gpl-9.0.tar.xz"
-          release_url="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest"
+          repo="FFmpeg-Builds/FFmpeg-Builds"
+          release_url="https://github.com/${repo}/releases/download/latest"
+
           curl_common=(
             --fail
             --location
             --retry 5
             --retry-all-errors
             --retry-delay 2
-            --user-agent "Mozilla/5.0 (GitHub Actions; ytpl-sync release workflow)"
+            --user-agent "ytpl-sync GitHub Actions"
           )
 
-          curl "${curl_common[@]}" "${release_url}/${archive_name}" -o ffmpeg.tar.xz
-          curl "${curl_common[@]}" "${release_url}/checksums.sha256" -o checksums.sha256
+          echo "Fetching latest FFmpeg release metadata..."
 
-          expected_sha256="$(awk -v archive="$archive_name" '$2 == archive || $2 == "*" archive { print $1; exit }' checksums.sha256)"
+          curl "${curl_common[@]}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            "https://api.github.com/repos/${repo}/releases/tags/latest" \
+            -o release.json
+
+          archive_name="$(jq -er '
+            [
+              .assets[].name
+              | select(test("^ffmpeg-n[0-9]+\\.[0-9]+-latest-linux64-gpl-[0-9]+\\.[0-9]+\\.tar\\.xz$"))
+              | {
+                  name: .,
+                  version: capture("^ffmpeg-n(?<major>[0-9]+)\\.(?<minor>[0-9]+)")
+                }
+            ]
+            | sort_by([
+                (.version.major | tonumber),
+                (.version.minor | tonumber)
+              ])
+            | last
+            | .name
+          ' release.json)"
+
+          echo "Selected FFmpeg archive: ${archive_name}"
+
+          echo "Downloading FFmpeg..."
+          curl "${curl_common[@]}" \
+            "${release_url}/${archive_name}" \
+            -o ffmpeg.tar.xz
+
+          echo "Downloading checksums..."
+          curl "${curl_common[@]}" \
+            "${release_url}/checksums.sha256" \
+            -o checksums.sha256
+
+          expected_sha256="$(
+            awk -v archive="$archive_name" \
+              '$2 == archive || $2 == "*" archive { print $1; exit }' \
+              checksums.sha256
+          )"
+
           if [[ -z "$expected_sha256" ]]; then
             echo "Checksum for ${archive_name} was not found" >&2
             exit 1
           fi
+
           printf '%s  ffmpeg.tar.xz\n' "$expected_sha256" | sha256sum -c -
 
-          if ! tar -tf ffmpeg.tar.xz >/dev/null 2>&1; then
-            echo "Downloaded FFmpeg payload is not a valid tar archive" >&2
-            ls -l ffmpeg.tar.xz >&2 || true
-            head -c 256 ffmpeg.tar.xz >&2 || true
+          echo "Validating archive..."
+          tar -tf ffmpeg.tar.xz >/dev/null
+
+          tar -xf ffmpeg.tar.xz \
+            -C ffmpeg_tmp \
+            --strip-components=1
+
+          ffmpeg_binary="$(
+            find ffmpeg_tmp \
+              -type f \
+              -name ffmpeg \
+              -perm -u+x \
+              -print -quit
+          )"
+
+          if [[ -z "$ffmpeg_binary" ]]; then
+            echo "FFmpeg executable not found in archive" >&2
             exit 1
           fi
 
-          tar -xf ffmpeg.tar.xz -C ffmpeg_tmp --strip-components=1
-          ffmpeg_binary="$(find ffmpeg_tmp -type f -name ffmpeg -perm -u+x -print -quit)"
-          if [[ -z "$ffmpeg_binary" ]]; then
-            echo "Extracted archive does not contain an executable ffmpeg binary" >&2
-            find ffmpeg_tmp -maxdepth 3 -type f -print >&2 || true
-            exit 1
-          fi
           mv "$ffmpeg_binary" package/bin/ffmpeg
           chmod +x package/bin/ffmpeg
 
+          echo "FFmpeg successfully bundled:"
+          package/bin/ffmpeg -version | head -n 1
       - name: Archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
